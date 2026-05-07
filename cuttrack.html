@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="CutTrack"/>
+<title>CutTrack – Culinary Job Tracker</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{background:#FAF7F2;font-family:Georgia,'Times New Roman',serif;color:#2C2416;}
+  input,select,textarea,button{font-family:inherit;}
+  ::-webkit-scrollbar{width:6px;}
+  ::-webkit-scrollbar-track{background:#F5F0E8;}
+  ::-webkit-scrollbar-thumb{background:#C4A882;border-radius:3px;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+
+const { useState, useEffect, useRef } = React;
+
+const JOB_CATEGORIES = {
+  "Executive Chef": [
+    "Corporate Executive Chef","Director of Culinary Operations","Food and Beverage Director",
+    "Culinary Consultant","Executive Sous Chef","Operations Manager","Logistics Manager",
+    "Private Chef","Estate Chef","R&D Chef","Institutional Food Service Director"
+  ],
+  "Boucher Chef": [
+    "Head Butcher","Master Butcher","Meat Department Manager","Meat Operations Manager",
+    "Butcher Supervisor","Charcuterie Specialist","HACCP Coordinator","Quality Assurance Manager",
+    "Meat Production Manager","Protein Procurement Manager","Whole Animal Butcher"
+  ],
+  "Whole Animal Butchery": [
+    "Primal Cutting","Meat Fabrication","Yield Management","Carcass Utilization",
+    "Cold Chain Management","Meat Science","Artisanal Butchery","Protein Sourcing","Food Safety Compliance"
+  ]
+};
+
+const STATUS_CONFIG = {
+  "Saved":       { color:"#8B7355", bg:"#F5F0E8", dot:"#8B7355" },
+  "Applied":     { color:"#2B6CB0", bg:"#EBF4FF", dot:"#4299E1" },
+  "Interviewing":{ color:"#6B46C1", bg:"#F3EEFF", dot:"#9F7AEA" },
+  "Offer":       { color:"#276749", bg:"#E6FFFA", dot:"#38A169" },
+  "Rejected":    { color:"#742A2A", bg:"#FFF5F5", dot:"#FC8181" },
+  "Withdrawn":   { color:"#4A5568", bg:"#F7FAFC", dot:"#A0AEC0" },
+};
+
+const PRIORITY = ["⭑ Low","⭑⭑ Medium","⭑⭑⭑ High"];
+const METHODS  = ["LinkedIn","Indeed","Email","Referral","Company Website","Recruiter","Other"];
+const HOME_COORDS = { lat:40.5887, lng:-83.1285 };
+
+function generateId(){ return Date.now().toString(36)+Math.random().toString(36).slice(2); }
+
+function formatDate(d){
+  if(!d) return "—";
+  return new Date(d+"T00:00:00").toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
+}
+
+function daysAgo(d){
+  if(!d) return null;
+  const diff=Math.floor((Date.now()-new Date(d+"T00:00:00"))/86400000);
+  if(diff===0) return "Today";
+  if(diff===1) return "1 day ago";
+  return `${diff} days ago`;
+}
+
+function haversine(a,b){
+  const R=3958.8,dLat=(b.lat-a.lat)*Math.PI/180,dLon=(b.lng-a.lng)*Math.PI/180;
+  const s=Math.sin(dLat/2)**2+Math.cos(a.lat*Math.PI/180)*Math.cos(b.lat*Math.PI/180)*Math.sin(dLon/2)**2;
+  return R*2*Math.asin(Math.sqrt(s));
+}
+
+async function geocode(query){
+  try{
+    const r=await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`,{headers:{"Accept-Language":"en"}});
+    const d=await r.json();
+    if(d.length) return {lat:parseFloat(d[0].lat),lng:parseFloat(d[0].lon)};
+  }catch{}
+  return null;
+}
+
+function exportCSV(jobs){
+  const cols=["Title","Category","Company","Location","Distance (mi)","Salary Asked","Salary Offered",
+    "Status","Priority","Method","Date Posted","Date Applied","Follow-Up Date",
+    "Interview 1","Interview 2","Interview 3","Contact Name","Contact Email","Resume Version","Job URL","Notes"];
+  const rows=jobs.map(j=>[
+    j.title,j.category,j.company,j.location,j.distanceMiles,j.salary,j.salaryOffered,
+    j.status,j.priority,j.method,j.datePosted,j.dateApplied,j.followUpDate,
+    j.interviewDate1,j.interviewDate2,j.interviewDate3,
+    j.contactName,j.contactEmail,j.resumeVersion,j.jobUrl,
+    (j.notes||"").replace(/\n/g," ")
+  ].map(v=>`"${(v||"").toString().replace(/"/g,'""')}"`));
+  const csv=[cols.map(c=>`"${c}"`).join(","),...rows.map(r=>r.join(","))].join("\n");
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
+  a.download=`job-tracker-${new Date().toISOString().slice(0,10)}.csv`;
+  a.click();
+}
+
+const EMPTY={
+  id:"",title:"",category:"",company:"",location:"",salary:"",salaryOffered:"",
+  status:"Applied",priority:"⭑⭑ Medium",method:"LinkedIn",
+  datePosted:"",dateApplied:"",followUpDate:"",
+  interviewDate1:"",interviewDate2:"",interviewDate3:"",
+  contactName:"",contactEmail:"",resumeVersion:"",notes:"",distanceMiles:"",jobUrl:""
+};
+
+function App(){
+  const [jobs,setJobs]=useState(()=>{try{return JSON.parse(localStorage.getItem("culinary_jobs")||"[]")}catch{return []}});
+  const [showForm,setShowForm]=useState(false);
+  const [editJob,setEditJob]=useState(null);
+  const [form,setForm]=useState(EMPTY);
+  const [filterStatus,setFilterStatus]=useState("All");
+  const [filterCat,setFilterCat]=useState("All");
+  const [search,setSearch]=useState("");
+  const [sortBy,setSortBy]=useState("dateApplied");
+  const [expandedId,setExpandedId]=useState(null);
+  const [tab,setTab]=useState("tracker");
+  const [distLoading,setDistLoading]=useState(false);
+  const formRef=useRef(null);
+
+  useEffect(()=>{localStorage.setItem("culinary_jobs",JSON.stringify(jobs));},[jobs]);
+  useEffect(()=>{if(showForm&&formRef.current) formRef.current.scrollIntoView({behavior:"smooth",block:"start"});},[showForm]);
+
+  const f=(field,value)=>setForm(p=>({...p,[field]:value}));
+
+  async function calcDistance(){
+    if(!form.location) return;
+    setDistLoading(true);
+    const coords=await geocode(form.location+", USA");
+    setForm(p=>({...p,distanceMiles:coords?haversine(HOME_COORDS,coords).toFixed(1):"N/A"}));
+    setDistLoading(false);
+  }
+
+  function openAdd(){setForm({...EMPTY,id:generateId(),dateApplied:new Date().toISOString().slice(0,10)});setEditJob(null);setShowForm(true);}
+  function openEdit(j){setForm({...j});setEditJob(j.id);setShowForm(true);setExpandedId(null);}
+  function saveJob(){
+    if(!form.title||!form.company) return;
+    if(editJob) setJobs(j=>j.map(x=>x.id===editJob?form:x));
+    else        setJobs(j=>[form,...j]);
+    setShowForm(false);setEditJob(null);
+  }
+  function deleteJob(id){
+    if(confirm("Remove this job?")){ setJobs(j=>j.filter(x=>x.id!==id)); if(expandedId===id) setExpandedId(null); }
+  }
+  function updateStatus(id,status){setJobs(j=>j.map(x=>x.id===id?{...x,status}:x));}
+
+  const filtered=jobs
+    .filter(j=>filterStatus==="All"||j.status===filterStatus)
+    .filter(j=>filterCat==="All"||j.category===filterCat)
+    .filter(j=>{const q=search.toLowerCase();return !q||j.title.toLowerCase().includes(q)||j.company.toLowerCase().includes(q)||(j.location||"").toLowerCase().includes(q);})
+    .sort((a,b)=>{
+      if(sortBy==="dateApplied") return (b.dateApplied||"").localeCompare(a.dateApplied||"");
+      if(sortBy==="company")     return a.company.localeCompare(b.company);
+      if(sortBy==="priority")    return PRIORITY.indexOf(b.priority)-PRIORITY.indexOf(a.priority);
+      if(sortBy==="status")      return a.status.localeCompare(b.status);
+      if(sortBy==="distance")    return parseFloat(a.distanceMiles||999)-parseFloat(b.distanceMiles||999);
+      return 0;
+    });
+
+  const stats={
+    total:jobs.length,
+    applied:jobs.filter(j=>j.status==="Applied").length,
+    interviewing:jobs.filter(j=>j.status==="Interviewing").length,
+    offers:jobs.filter(j=>j.status==="Offer").length,
+    followUps:jobs.filter(j=>{if(!j.followUpDate)return false;const d=Math.floor((new Date(j.followUpDate+"T00:00:00")-Date.now())/86400000);return d>=0&&d<=3;}).length,
+  };
+
+  return (
+    <div style={{background:"#FAF7F2",minHeight:"100vh"}}>
+
+      {/* HEADER */}
+      <div style={{background:"#2C2416",color:"#FAF7F2",padding:"0 16px",boxShadow:"0 2px 12px rgba(0,0,0,0.3)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"16px 0 10px"}}>
+          <div>
+            <div style={{display:"flex",alignItems:"center",gap:8}}>
+              <span style={{fontSize:24}}>🔪</span>
+              <span style={{fontSize:22,fontWeight:700,color:"#E8C97A",letterSpacing:"-0.5px"}}>CutTrack</span>
+            </div>
+            <p style={{margin:"3px 0 0",fontSize:12,color:"#A89070"}}>Culinary &amp; Butchery Tracker · 43302</p>
+          </div>
+          <div style={{display:"flex",gap:8}}>
+            {jobs.length>0&&<button onClick={()=>exportCSV(jobs)} style={{background:"none",color:"#E8C97A",border:"1px solid #E8C97A",borderRadius:7,padding:"8px 12px",fontSize:12,cursor:"pointer"}}>⬇ CSV</button>}
+            <button onClick={openAdd} style={{background:"#E8C97A",color:"#2C2416",border:"none",borderRadius:7,padding:"8px 14px",fontWeight:700,fontSize:13,cursor:"pointer"}}>+ Add</button>
+          </div>
+        </div>
+        <div style={{display:"flex",gap:0}}>
+          {[["tracker","📋 Tracker"],["boards","🔗 Boards"],["insights","📊 Insights"]].map(([t,l])=>(
+            <button key={t} onClick={()=>setTab(t)} style={{background:"none",border:"none",borderBottom:tab===t?"3px solid #E8C97A":"3px solid transparent",color:tab===t?"#E8C97A":"#A89070",padding:"10px 14px",cursor:"pointer",fontSize:13}}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{maxWidth:700,margin:"0 auto",padding:"16px 12px 80px"}}>
+
+        {/* ═══ TRACKER ═══ */}
+        {tab==="tracker"&&<>
+
+          {/* Stats */}
+          <div style={{display:"flex",gap:8,marginBottom:16,flexWrap:"wrap"}}>
+            {[{label:"Total",val:stats.total,icon:"📁"},{label:"Applied",val:stats.applied,icon:"📨"},
+              {label:"Interview",val:stats.interviewing,icon:"🎤"},{label:"Offers",val:stats.offers,icon:"🏆"},
+              {label:"Follow-ups",val:stats.followUps,icon:"⏰",warn:stats.followUps>0}].map(s=>(
+              <div key={s.label} style={{flex:1,minWidth:70,background:s.warn?"#FFFBEB":"#fff",border:s.warn?"1px solid #F6AD55":"1px solid #E8DDD0",borderRadius:10,padding:"10px 8px",display:"flex",flexDirection:"column",alignItems:"center",gap:2}}>
+                <span style={{fontSize:18}}>{s.icon}</span>
+                <span style={{fontSize:22,fontWeight:700,color:"#2C2416",lineHeight:1}}>{s.val}</span>
+                <span style={{fontSize:10,color:"#8B7355",textAlign:"center"}}>{s.label}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Form */}
+          {showForm&&(
+            <div ref={formRef} style={{background:"#fff",border:"1px solid #D9CFC4",borderRadius:12,padding:"18px",marginBottom:16,boxShadow:"0 4px 20px rgba(0,0,0,0.06)"}}>
+              <h2 style={{margin:"0 0 16px",fontSize:17,color:"#2C2416"}}>{editJob?"Edit Job":"Add New Job"}</h2>
+
+              {[["Core Info",[
+                  ["sel","Job Title *","title",null],
+                  ["txt","Company *","company","Company name"],
+                  ["loc","Location","location","City, State or ZIP"],
+                  ["dist","Distance from 43302","distanceMiles",""],
+                  ["txt","Job Posting URL","jobUrl","https://..."],
+                  ["sel2","Status","status",null],
+                  ["sel3","Priority","priority",null],
+                  ["sel4","Method","method",null],
+                ]],
+                ["Salary",[
+                  ["txt","Salary Asked / Listed","salary","e.g. $75,000–$90,000"],
+                  ["txt","Salary Offered","salaryOffered","Fill in if offer received"],
+                ]],
+                ["Dates",[
+                  ["date","Date Posted","datePosted",null],
+                  ["date","Date Applied","dateApplied",null],
+                  ["date","Follow-up Date","followUpDate",null],
+                ]],
+                ["Interview Dates",[
+                  ["date","Interview Round 1","interviewDate1",null],
+                  ["date","Interview Round 2","interviewDate2",null],
+                  ["date","Interview Round 3","interviewDate3",null],
+                ]],
+                ["Contact",[
+                  ["txt","Contact Name","contactName","Hiring manager / recruiter"],
+                  ["txt","Contact Email","contactEmail","contact@company.com"],
+                  ["txt","Resume Version","resumeVersion","e.g. Chef_v3"],
+                ]]
+              ].map(([section,fields])=>(
+                <div key={section}>
+                  <div style={{fontSize:10,fontWeight:800,letterSpacing:"1.5px",textTransform:"uppercase",color:"#A89070",borderBottom:"1px solid #E8DDD0",paddingBottom:5,marginBottom:12,marginTop:18}}>{section}</div>
+                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"12px 14px"}}>
+                    {fields.map(([type,label,field,placeholder])=>(
+                      <div key={field} style={{display:"flex",flexDirection:"column",gap:4}}>
+                        <label style={{fontSize:11,fontWeight:600,color:"#6B5744",textTransform:"uppercase",letterSpacing:"0.5px"}}>{label}</label>
+                        {type==="sel"&&(
+                          <select style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} value={form.title} onChange={e=>{const title=e.target.value;const cat=Object.entries(JOB_CATEGORIES).find(([,v])=>v.includes(title))?.[0]||"";setForm(p=>({...p,title,category:cat}));}}>
+                            <option value="">— Select —</option>
+                            {Object.entries(JOB_CATEGORIES).map(([cat,titles])=>(
+                              <optgroup key={cat} label={cat}>{titles.map(t=><option key={t} value={t}>{t}</option>)}</optgroup>
+                            ))}
+                          </select>
+                        )}
+                        {type==="sel2"&&(
+                          <select style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} value={form.status} onChange={e=>f("status",e.target.value)}>
+                            {Object.keys(STATUS_CONFIG).map(s=><option key={s}>{s}</option>)}
+                          </select>
+                        )}
+                        {type==="sel3"&&(
+                          <select style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} value={form.priority} onChange={e=>f("priority",e.target.value)}>
+                            {PRIORITY.map(p=><option key={p}>{p}</option>)}
+                          </select>
+                        )}
+                        {type==="sel4"&&(
+                          <select style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} value={form.method} onChange={e=>f("method",e.target.value)}>
+                            {METHODS.map(m=><option key={m}>{m}</option>)}
+                          </select>
+                        )}
+                        {type==="txt"&&<input style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} placeholder={placeholder} value={form[field]} onChange={e=>f(field,e.target.value)}/>}
+                        {type==="date"&&<input type="date" style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} value={form[field]} onChange={e=>f(field,e.target.value)}/>}
+                        {type==="loc"&&(
+                          <div style={{display:"flex",gap:5}}>
+                            <input style={{flex:1,padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416"}} placeholder={placeholder} value={form[field]} onChange={e=>f(field,e.target.value)}/>
+                            <button onClick={calcDistance} disabled={distLoading||!form.location} style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:12,cursor:"pointer",background:"#F5F0E8",color:"#6B5744",whiteSpace:"nowrap"}}>{distLoading?"…":"📍"}</button>
+                          </div>
+                        )}
+                        {type==="dist"&&<input style={{padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#F0EBE3",color:"#2C2416"}} placeholder="Auto-filled or manual" value={form.distanceMiles?`${form.distanceMiles} mi`:""} onChange={e=>f("distanceMiles",e.target.value.replace(/[^0-9.]/g,""))}/>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+
+              <div style={{marginTop:18}}>
+                <div style={{fontSize:10,fontWeight:800,letterSpacing:"1.5px",textTransform:"uppercase",color:"#A89070",borderBottom:"1px solid #E8DDD0",paddingBottom:5,marginBottom:12}}>Notes</div>
+                <textarea style={{width:"100%",padding:"8px 10px",borderRadius:7,border:"1px solid #D9CFC4",fontSize:13,background:"#FDFAF7",color:"#2C2416",minHeight:80,resize:"vertical"}}
+                  placeholder="Interview rounds, recruiter feedback, gut feeling, red flags…"
+                  value={form.notes} onChange={e=>f("notes",e.target.value)}/>
+              </div>
+
+              <div style={{display:"flex",gap:8,marginTop:16}}>
+                <button onClick={saveJob} style={{background:"#2C2416",color:"#E8C97A",border:"none",borderRadius:8,padding:"11px 20px",fontWeight:700,fontSize:14,cursor:"pointer"}}>{editJob?"Save Changes":"Add to Tracker"}</button>
+                <button onClick={()=>{setShowForm(false);setEditJob(null);}} style={{background:"none",color:"#8B7355",border:"1px solid #D9CFC4",borderRadius:8,padding:"11px 16px",fontSize:14,cursor:"pointer"}}>Cancel</button>
+              </div>
+            </div>
+          )}
+
+          {/* Filters */}
+          <div style={{display:"flex",gap:8,marginBottom:12,flexWrap:"wrap"}}>
+            <input style={{flex:2,minWidth:140,padding:"8px 12px",borderRadius:8,border:"1px solid #D9CFC4",fontSize:13,background:"#fff"}} placeholder="Search…" value={search} onChange={e=>setSearch(e.target.value)}/>
+            <select style={{flex:1,minWidth:110,padding:"8px 10px",borderRadius:8,border:"1px solid #D9CFC4",fontSize:12,background:"#fff"}} value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}>
+              <option value="All">All Statuses</option>
+              {Object.keys(STATUS_CONFIG).map(s=><option key={s}>{s}</option>)}
+            </select>
+            <select style={{flex:1,minWidth:110,padding:"8px 10px",borderRadius:8,border:"1px solid #D9CFC4",fontSize:12,background:"#fff"}} value={sortBy} onChange={e=>setSortBy(e.target.value)}>
+              <option value="dateApplied">Date Applied</option>
+              <option value="distance">Distance</option>
+              <option value="company">Company</option>
+              <option value="priority">Priority</option>
+              <option value="status">Status</option>
+            </select>
+          </div>
+
+          {/* Job List */}
+          {filtered.length===0?(
+            <div style={{textAlign:"center",padding:"50px 20px",color:"#8B7355"}}>
+              <p style={{fontSize:40}}>🥩</p>
+              <p style={{marginTop:10}}>{jobs.length===0?"No jobs yet. Tap + Add to start!":"No jobs match these filters."}</p>
+            </div>
+          ):(
+            <div style={{display:"flex",flexDirection:"column",gap:10}}>
+              {filtered.map(job=>{
+                const sc=STATUS_CONFIG[job.status]||STATUS_CONFIG["Applied"];
+                const isExp=expandedId===job.id;
+                const followUpSoon=job.followUpDate&&(()=>{const d=Math.floor((new Date(job.followUpDate+"T00:00:00")-Date.now())/86400000);return d>=0&&d<=3;})();
+                const interviewSoon=[job.interviewDate1,job.interviewDate2,job.interviewDate3].some(d=>d&&Math.abs(Math.floor((new Date(d+"T00:00:00")-Date.now())/86400000))<=1);
+                const salaryDelta=(()=>{
+                  if(!job.salary||!job.salaryOffered) return null;
+                  const n=s=>parseFloat(s.replace(/[^0-9.]/g,""));
+                  const asked=n(job.salary),offered=n(job.salaryOffered);
+                  if(isNaN(asked)||isNaN(offered)||!asked) return null;
+                  const pct=Math.round(((offered-asked)/asked)*100);
+                  return {pct,above:pct>=0};
+                })();
+
+                return (
+                  <div key={job.id} style={{background:"#fff",border:(followUpSoon||interviewSoon)?"1px solid #F6AD55":"1px solid #E8DDD0",borderRadius:10,overflow:"hidden",boxShadow:"0 1px 4px rgba(0,0,0,0.04)"}}>
+                    <div onClick={()=>setExpandedId(isExp?null:job.id)} style={{padding:"14px 16px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
+                      <div style={{flex:1}}>
+                        <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:5}}>
+                          <span style={{fontWeight:700,fontSize:14,color:"#2C2416"}}>{job.title||"Untitled"}</span>
+                          <span style={{display:"flex",alignItems:"center",gap:4,fontSize:11,fontWeight:600,padding:"2px 8px",borderRadius:20,background:sc.bg,color:sc.color}}>
+                            <span style={{width:6,height:6,borderRadius:"50%",background:sc.dot,display:"inline-block"}}/>
+                            {job.status}
+                          </span>
+                          {job.priority==="⭑⭑⭑ High"&&<span style={{fontSize:9,fontWeight:800,color:"#C05621",background:"#FEEBCB",padding:"2px 6px",borderRadius:4}}>HIGH</span>}
+                          {interviewSoon&&<span style={{fontSize:9,fontWeight:800,color:"#6B46C1",background:"#F3EEFF",padding:"2px 6px",borderRadius:4}}>🎤 SOON</span>}
+                        </div>
+                        <div style={{display:"flex",flexWrap:"wrap",gap:"3px 10px",fontSize:12,color:"#6B5744"}}>
+                          <span>🏢 {job.company||"—"}</span>
+                          {job.location&&<span>📍 {job.location}</span>}
+                          {job.distanceMiles&&<span>🗺 {job.distanceMiles} mi</span>}
+                          {job.salary&&<span>💰 {job.salary}</span>}
+                          {job.salaryOffered&&<span style={{color:"#276749",fontWeight:600}}>✅ {job.salaryOffered}</span>}
+                          {salaryDelta&&<span style={{color:salaryDelta.above?"#276749":"#C53030",fontWeight:600}}>({salaryDelta.above?"+":""}{salaryDelta.pct}%)</span>}
+                          {job.dateApplied&&<span>📅 {daysAgo(job.dateApplied)}</span>}
+                          {followUpSoon&&<span style={{color:"#B7791F",fontWeight:600}}>⏰ {formatDate(job.followUpDate)}</span>}
+                        </div>
+                        {job.category&&<span style={{display:"inline-block",marginTop:5,fontSize:10,background:"#F5F0E8",color:"#8B7355",padding:"2px 7px",borderRadius:4,fontWeight:600}}>{job.category}</span>}
+                      </div>
+                      <span style={{fontSize:11,color:"#A89070",flexShrink:0,marginTop:2}}>{isExp?"▲":"▼"}</span>
+                    </div>
+
+                    {isExp&&(
+                      <div style={{borderTop:"1px solid #F0E8DE",padding:"14px 16px",background:"#FDFAF7"}}>
+                        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px 16px",marginBottom:12}}>
+                          {[
+                            ["Date Posted",formatDate(job.datePosted)],
+                            ["Date Applied",formatDate(job.dateApplied)],
+                            ["Follow-up",formatDate(job.followUpDate)],
+                            ["Interview 1",job.interviewDate1?formatDate(job.interviewDate1):"—"],
+                            ["Interview 2",job.interviewDate2?formatDate(job.interviewDate2):"—"],
+                            ["Interview 3",job.interviewDate3?formatDate(job.interviewDate3):"—"],
+                            ["Salary Asked",job.salary||"—"],
+                            ["Salary Offered",job.salaryOffered||"—"],
+                            ["Distance",job.distanceMiles?`${job.distanceMiles} mi`:"—"],
+                            ["Method",job.method],
+                            ["Contact",job.contactName||"—"],
+                            ["Email",job.contactEmail||"—"],
+                            ["Resume",job.resumeVersion||"—"],
+                            ["Priority",job.priority],
+                          ].map(([k,v])=>(
+                            <div key={k}>
+                              <div style={{fontSize:10,fontWeight:700,color:"#A89070",textTransform:"uppercase",letterSpacing:"0.5px"}}>{k}</div>
+                              <div style={{fontSize:12,color:"#2C2416"}}>{v}</div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {job.jobUrl&&(
+                          <div style={{marginBottom:10}}>
+                            <div style={{fontSize:10,fontWeight:700,color:"#A89070",textTransform:"uppercase",letterSpacing:"0.5px",marginBottom:2}}>Job Posting</div>
+                            <a href={job.jobUrl} target="_blank" rel="noopener noreferrer" style={{fontSize:12,color:"#2B6CB0",wordBreak:"break-all"}}>{job.jobUrl}</a>
+                          </div>
+                        )}
+
+                        {job.notes&&(
+                          <div style={{background:"#F5F0E8",borderRadius:8,padding:"10px 12px",marginBottom:12}}>
+                            <div style={{fontSize:10,fontWeight:700,color:"#A89070",textTransform:"uppercase",letterSpacing:"0.5px",marginBottom:4}}>Notes</div>
+                            <p style={{fontSize:12,color:"#2C2416",lineHeight:1.6,margin:0}}>{job.notes}</p>
+                          </div>
+                        )}
+
+                        <div style={{marginBottom:12}}>
+                          <div style={{fontSize:10,fontWeight:700,color:"#A89070",textTransform:"uppercase",letterSpacing:"0.5px",marginBottom:6}}>Quick Status</div>
+                          <div style={{display:"flex",flexWrap:"wrap",gap:5}}>
+                            {Object.keys(STATUS_CONFIG).map(s=>(
+                              <button key={s} onClick={()=>updateStatus(job.id,s)}
+                                style={{padding:"4px 10px",borderRadius:20,border:"1px solid #D9CFC4",fontSize:11,cursor:"pointer",background:job.status===s?"#2C2416":"#fff",color:job.status===s?"#E8C97A":"#6B5744"}}>{s}</button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div style={{display:"flex",gap:8}}>
+                          <button onClick={()=>openEdit(job)} style={{background:"#F5F0E8",border:"none",borderRadius:7,padding:"7px 12px",fontSize:12,cursor:"pointer",color:"#2C2416"}}>✏️ Edit</button>
+                          <button onClick={()=>deleteJob(job.id)} style={{background:"#FFF5F5",border:"none",borderRadius:7,padding:"7px 12px",fontSize:12,cursor:"pointer",color:"#C53030"}}>🗑 Remove</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>}
+
+        {/* ═══ BOARDS ═══ */}
+        {tab==="boards"&&(
+          <div>
+            <h2 style={{fontSize:17,fontWeight:700,color:"#2C2416",marginBottom:6}}>Job Boards · 45-mile radius</h2>
+            <p style={{color:"#6B5744",fontSize:13,marginBottom:16}}>Filtered for culinary &amp; butchery roles near Marion, OH.</p>
+            <div style={{display:"flex",flexDirection:"column",gap:10}}>
+              {[
+                {name:"Indeed",icon:"🔍",url:"https://www.indeed.com/jobs?q=executive+chef+OR+butcher+OR+culinary&l=43302&radius=45",desc:"Largest board — search each title separately"},
+                {name:"LinkedIn Jobs",icon:"💼",url:"https://www.linkedin.com/jobs/search/?keywords=executive%20chef&location=43302&distance=45",desc:"Best for corporate and director-level roles"},
+                {name:"Culinary Agents",icon:"🍽",url:"https://culinaryagents.com/jobs?q=executive+chef&location=Ohio",desc:"Industry-specific culinary board"},
+                {name:"Meatingplace",icon:"🥩",url:"https://www.meatingplace.com/Industry/Jobs",desc:"Meat industry — butchery, production, procurement"},
+                {name:"HCareers",icon:"🏨",url:"https://www.hcareers.com/jobs?q=executive+chef&location=Marion%2C+OH",desc:"Hospitality-focused, strong for F&B Director"},
+                {name:"ZipRecruiter",icon:"⚡",url:"https://www.ziprecruiter.com/Jobs/Executive-Chef?l=Marion,+OH&radius=45",desc:"Good for regional and smaller employers"},
+                {name:"Glassdoor",icon:"🪟",url:"https://www.glassdoor.com/Job/ohio-executive-chef-jobs-SRCH_IL.0,4_IS1347_KO5,19.htm",desc:"Shows salary data alongside listings"},
+                {name:"Hospitality Online",icon:"⭐",url:"https://www.hospitalityonline.com/jobs?q=chef&location=Ohio",desc:"Fine dining and private estate chef roles"},
+              ].map(b=>(
+                <a key={b.name} href={b.url} target="_blank" rel="noopener noreferrer"
+                  style={{display:"flex",alignItems:"center",gap:12,background:"#fff",border:"1px solid #E8DDD0",borderRadius:10,padding:"14px 16px",textDecoration:"none",color:"#2C2416"}}>
+                  <span style={{fontSize:22,flexShrink:0}}>{b.icon}</span>
+                  <div><div style={{fontWeight:700,fontSize:14,marginBottom:2}}>{b.name}</div><div style={{fontSize:12,color:"#6B5744"}}>{b.desc}</div></div>
+                  <span style={{marginLeft:"auto",fontSize:16,color:"#A89070"}}>→</span>
+                </a>
+              ))}
+            </div>
+
+            <h3 style={{fontSize:15,fontWeight:700,color:"#2C2416",margin:"28px 0 10px"}}>Search Terms</h3>
+            <div style={{display:"flex",flexWrap:"wrap",gap:7}}>
+              {Object.values(JOB_CATEGORIES).flat().map(t=>(
+                <span key={t} style={{background:"#F5F0E8",color:"#6B5744",borderRadius:20,padding:"4px 10px",fontSize:12,border:"1px solid #E8DDD0"}}>{t}</span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ═══ INSIGHTS ═══ */}
+        {tab==="insights"&&(
+          <div>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+              <h2 style={{fontSize:17,fontWeight:700,color:"#2C2416"}}>Insights</h2>
+              {jobs.length>0&&<button onClick={()=>exportCSV(jobs)} style={{background:"none",color:"#2B6CB0",border:"1px solid #2B6CB0",borderRadius:7,padding:"7px 12px",fontSize:12,cursor:"pointer"}}>⬇ Export CSV</button>}
+            </div>
+            {jobs.length===0?<p style={{color:"#8B7355"}}>Add jobs to see insights.</p>:(
+              <div style={{display:"flex",flexDirection:"column",gap:12}}>
+
+                {[
+                  {title:"By Status",items:Object.keys(STATUS_CONFIG).map(s=>({label:s,count:jobs.filter(j=>j.status===s).length,color:STATUS_CONFIG[s].dot}))},
+                  {title:"By Category",items:Object.keys(JOB_CATEGORIES).map(c=>({label:c,count:jobs.filter(j=>j.category===c).length,color:"#8B7355"}))},
+                  {title:"By Method",items:METHODS.map(m=>({label:m,count:jobs.filter(j=>j.method===m).length,color:"#4A6FA5"})).filter(x=>x.count>0)},
+                ].map(section=>(
+                  <div key={section.title} style={{background:"#fff",border:"1px solid #E8DDD0",borderRadius:10,padding:"16px"}}>
+                    <h3 style={{margin:"0 0 12px",fontSize:14,fontWeight:700,color:"#2C2416"}}>{section.title}</h3>
+                    {section.items.map(item=>{
+                      const pct=jobs.length?Math.round((item.count/jobs.length)*100):0;
+                      return(
+                        <div key={item.label} style={{display:"flex",alignItems:"center",gap:8,marginBottom:8}}>
+                          <span style={{width:90,fontSize:11,color:"#6B5744",flexShrink:0}}>{item.label}</span>
+                          <div style={{flex:1,height:8,background:"#F0E8DE",borderRadius:4,overflow:"hidden"}}>
+                            <div style={{height:"100%",borderRadius:4,background:item.color,width:`${pct}%`,minWidth:item.count?4:0,transition:"width 0.4s"}}/>
+                          </div>
+                          <span style={{width:20,textAlign:"right",fontSize:12,fontWeight:600,color:"#2C2416"}}>{item.count}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+
+                {/* Salary comparison */}
+                <div style={{background:"#fff",border:"1px solid #E8DDD0",borderRadius:10,padding:"16px"}}>
+                  <h3 style={{margin:"0 0 12px",fontSize:14,fontWeight:700,color:"#2C2416"}}>Salary: Asked vs. Offered</h3>
+                  {jobs.filter(j=>j.salary&&j.salaryOffered).length===0?(
+                    <p style={{color:"#999",fontSize:12}}>Fill in both salary fields on any job with an offer.</p>
+                  ):jobs.filter(j=>j.salary&&j.salaryOffered).map(j=>{
+                    const n=s=>parseFloat(s.replace(/[^0-9.]/g,""));
+                    const asked=n(j.salary),offered=n(j.salaryOffered);
+                    const pct=(!isNaN(asked)&&!isNaN(offered)&&asked)?Math.round(((offered-asked)/asked)*100):null;
+                    return(
+                      <div key={j.id} style={{padding:"8px 0",borderBottom:"1px solid #F0E8DE"}}>
+                        <div style={{fontWeight:600,fontSize:13}}>{j.company}</div>
+                        <div style={{fontSize:12,color:"#555",marginTop:2}}>
+                          Asked: <b>{j.salary}</b> → Offered: <b style={{color:"#276749"}}>{j.salaryOffered}</b>
+                          {pct!==null&&<span style={{marginLeft:8,fontWeight:700,color:pct>=0?"#276749":"#C53030"}}>({pct>=0?"+":""}{pct}%)</span>}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Upcoming */}
+                <div style={{background:"#fff",border:"1px solid #E8DDD0",borderRadius:10,padding:"16px"}}>
+                  <h3 style={{margin:"0 0 12px",fontSize:14,fontWeight:700,color:"#2C2416"}}>Upcoming Dates</h3>
+                  {(()=>{
+                    const items=jobs.flatMap(j=>{
+                      const out=[];
+                      if(j.followUpDate) out.push({label:"Follow-up",date:j.followUpDate,job:j});
+                      [j.interviewDate1,j.interviewDate2,j.interviewDate3].forEach((d,i)=>{if(d) out.push({label:`Interview ${i+1}`,date:d,job:j});});
+                      return out;
+                    }).sort((a,b)=>a.date.localeCompare(b.date)).slice(0,10);
+                    if(!items.length) return <p style={{color:"#999",fontSize:12}}>No upcoming dates set.</p>;
+                    return items.map((item,i)=>{
+                      const diff=Math.floor((new Date(item.date+"T00:00:00")-Date.now())/86400000);
+                      const overdue=diff<0;
+                      return(
+                        <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:"1px solid #F0E8DE"}}>
+                          <div>
+                            <div style={{fontWeight:600,fontSize:13}}>{item.job.company}</div>
+                            <div style={{fontSize:11,color:"#666"}}>{item.label} · {formatDate(item.date)}</div>
+                          </div>
+                          <span style={{fontSize:11,fontWeight:700,padding:"3px 8px",borderRadius:20,background:overdue?"#FFF5F5":diff<=3?"#FFFBEB":"#F0FFF4",color:overdue?"#C53030":diff<=3?"#B7791F":"#276749"}}>
+                            {overdue?`${Math.abs(diff)}d overdue`:diff===0?"Today!":`${diff}d`}
+                          </span>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+
+              </div>
+            )}
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
